@@ -5,6 +5,12 @@
     Modalita: freecam, orbit, cinematic (path keyframe), drone, follow.
     Sicurezza: alla chiusura, alla morte del ped o allo stop della risorsa
     la camera gameplay viene sempre ripristinata (niente stuck cam).
+
+    v1.1.0: state machine (idle/opening/active/transition/closing/error),
+    transizioni fluide blend tra modalita/preset, salvataggio/ripristino
+    stato in KVP, anti-stuck watchdog, preset CRUD (KVP + sync DB via
+    server), notifiche toast NUI con fallback, gestione errori con pcall.
+    Espone il globale CamyClient per client/speedcam.lua e client/phone.lua.
 ]]
 
 local RESOURCE = GetCurrentResourceName()
@@ -46,6 +52,19 @@ local state = {
     -- foto
     lastPhotoAt = 0,
     galleryOpen = false,
+    -- v1.1.0 state machine: idle|opening|active|transition|closing|error
+    phase = 'idle',
+    prevMode = nil,
+    openedAt = 0,            -- GetGameTimer() all'apertura (watchdog)
+    lastInputAt = 0,         -- ultimo input giocatore (watchdog anti-stuck)
+    consecutiveErrors = 0,   -- errori update consecutivi (recupero pcall)
+    -- transizione blend: da snapshot iniziale alla posa calcolata dalla
+    -- modalita corrente; state.pos/rot/fov restano la posa "logica",
+    -- display* e' cio' che viene renderizzato durante il blend.
+    transition = nil,        -- { startedAt, durationMs, fromPos, fromRot, fromFov }
+    displayPos = nil,
+    displayRot = nil,
+    displayFov = nil,
 }
 
 local presets = {} -- nome -> { coords, rotation, fov }
@@ -124,10 +143,62 @@ local function catmullRom(p0, p1, p2, p3, t)
     )
 end
 
-local function notify(msg)
+-- Esegue fn con pcall: un errore in una modalita/callback non deve mai
+-- lasciare la camera bloccata. Ritorna ok, risultato-o-errore.
+local function safeCall(label, fn, ...)
+    local ok, result = pcall(fn, ...)
+    if not ok then
+        print(('[%s] errore in %s: %s'):format(RESOURCE, label, tostring(result)))
+    end
+    return ok, result
+end
+
+local function feedNotify(msg)
     BeginTextCommandThefeedPost('STRING')
     AddTextComponentSubstringPlayerName(msg)
     EndTextCommandThefeedPostTicker(false, true)
+end
+
+-- Notifica avanzata: toast NUI (action='toast', type=kind) + fallback
+-- ox_lib / feed GTA / chat secondo Config.Notify. kind: info|success|
+-- error|violation. data: tabella extra per la UI (es. dati violazione).
+local function toast(kind, title, message, durationMs, data)
+    local cfg = Config.Notify or {}
+    if cfg.nuiToast ~= false then
+        SendNUIMessage({
+            action = 'toast',
+            type = kind or 'info',
+            title = title or _L('app_name'),
+            message = message or '',
+            duration = durationMs or cfg.defaultDurationMs or 5000,
+            data = data,
+        })
+    end
+    if cfg.oxLib and GetResourceState('ox_lib') == 'started' then
+        local ok = pcall(function()
+            exports.ox_lib:notify({
+                title = title or _L('app_name'),
+                description = message or '',
+                type = kind == 'violation' and 'error' or (kind or 'inform'),
+                duration = durationMs or cfg.defaultDurationMs or 5000,
+            })
+        end)
+        if ok then return end
+    end
+    if cfg.chatFallback then
+        TriggerEvent('chat:addMessage', {
+            color = kind == 'violation' and { 255, 70, 70 } or { 120, 200, 255 },
+            args = { title or _L('app_name'), message or '' },
+        })
+    elseif cfg.feedFallback ~= false then
+        local prefix = kind == 'error' and '~r~' or (kind == 'success' and '~g~'
+            or (kind == 'violation' and '~r~' or '~b~'))
+        feedNotify(prefix .. (message or ''))
+    end
+end
+
+local function notify(msg)
+    feedNotify(msg)
 end
 
 -- ---------------------------------------------------------------------------
@@ -176,6 +247,118 @@ local function presetNames()
     return names
 end
 
+-- Dettaglio preset per NUI/telefono (retrocompatibile: sendState manda
+-- anche la vecchia lista di soli nomi in `presets`).
+local function presetDetails()
+    local out = {}
+    for _, name in ipairs(presetNames()) do
+        local p = presets[name]
+        out[#out + 1] = {
+            name = name,
+            builtin = p.builtin == true,
+            fov = p.fov,
+            coords = { x = p.coords.x, y = p.coords.y, z = p.coords.z },
+            rotation = { x = p.rotation.x, y = p.rotation.y, z = p.rotation.z },
+        }
+    end
+    return out
+end
+
+local function validPresetName(name)
+    if type(name) ~= 'string' then return nil end
+    name = name:gsub('^%s+', ''):gsub('%s+$', '')
+    local maxLen = (Config.Presets and Config.Presets.maxNameLength) or 40
+    if name == '' or #name > maxLen then return nil end
+    return name
+end
+
+local function presetCount()
+    local n = 0
+    for _ in pairs(presets) do n = n + 1 end
+    return n
+end
+
+-- Sync opzionale su DB via server (camy_presets). Senza DB il server
+-- risponde stored=false e resta valido il solo KVP locale.
+local function syncPresetToServer(action, name, preset, newName)
+    if not (Config.Presets and Config.Presets.syncToServer) then return end
+    local payload = nil
+    if preset then
+        payload = {
+            coords = { x = preset.coords.x, y = preset.coords.y, z = preset.coords.z },
+            rotation = { x = preset.rotation.x, y = preset.rotation.y, z = preset.rotation.z },
+            fov = preset.fov,
+            mode = state.mode,
+        }
+    end
+    TriggerServerEvent('camy:server:presetSync', action, name, payload, newName)
+end
+
+local function sendPresetsUpdated()
+    SendNUIMessage({ action = 'presetsUpdated', presets = presetDetails() })
+end
+
+-- CRUD preset. Ritornano ok, chiave-errore-locale.
+local function createPreset(name, overwrite)
+    name = validPresetName(name)
+    if not name then return false, 'notify_preset_name_invalid' end
+    if presets[name] and presets[name].builtin then return false, 'notify_preset_builtin' end
+    if presets[name] and not overwrite then return false, 'notify_preset_name_invalid' end
+    if not presets[name]
+        and presetCount() >= Config.Presets.maxSaved + #Config.Presets.defaults then
+        return false, 'notify_max_presets'
+    end
+    presets[name] = { coords = state.pos, rotation = state.rot, fov = state.fov }
+    savePresets()
+    syncPresetToServer('save', name, presets[name])
+    sendPresetsUpdated()
+    return true, name
+end
+
+local function renamePreset(oldName, newName)
+    oldName = validPresetName(oldName)
+    newName = validPresetName(newName)
+    if not oldName or not newName then return false, 'notify_preset_name_invalid' end
+    if not presets[oldName] then return false, 'notify_preset_not_found' end
+    if presets[oldName].builtin then return false, 'notify_preset_builtin' end
+    if presets[newName] then return false, 'notify_preset_name_invalid' end
+    presets[newName] = presets[oldName]
+    presets[oldName] = nil
+    savePresets()
+    syncPresetToServer('rename', oldName, presets[newName], newName)
+    sendPresetsUpdated()
+    return true, newName
+end
+
+local function deletePreset(name)
+    name = validPresetName(name)
+    if not name then return false, 'notify_preset_name_invalid' end
+    if not presets[name] then return false, 'notify_preset_not_found' end
+    if presets[name].builtin then return false, 'notify_preset_builtin' end
+    presets[name] = nil
+    savePresets()
+    syncPresetToServer('delete', name, nil)
+    sendPresetsUpdated()
+    return true, name
+end
+
+local function duplicatePreset(name, newName)
+    name = validPresetName(name)
+    newName = validPresetName(newName)
+    if not name or not newName then return false, 'notify_preset_name_invalid' end
+    if not presets[name] then return false, 'notify_preset_not_found' end
+    if presets[newName] then return false, 'notify_preset_name_invalid' end
+    if presetCount() >= Config.Presets.maxSaved + #Config.Presets.defaults then
+        return false, 'notify_max_presets'
+    end
+    local p = presets[name]
+    presets[newName] = { coords = p.coords, rotation = p.rotation, fov = p.fov }
+    savePresets()
+    syncPresetToServer('save', newName, presets[newName])
+    sendPresetsUpdated()
+    return true, newName
+end
+
 -- ---------------------------------------------------------------------------
 -- NUI: invio stato
 -- ---------------------------------------------------------------------------
@@ -195,6 +378,10 @@ local function sendState()
         segmentTime = state.segmentTime,
         keyframes = #state.keyframes,
         presets = presetNames(),
+        presetDetails = presetDetails(),
+        phase = state.phase,
+        locale = Config.Locale or 'it',
+        transitioning = state.transition ~= nil,
         coords = { x = state.pos.x, y = state.pos.y, z = state.pos.z },
         rotation = { x = state.rot.x, y = state.rot.y, z = state.rot.z },
     })
@@ -236,7 +423,8 @@ local function applyOptics()
 end
 
 local function createCamera()
-    if state.cam then return end
+    if state.cam and DoesCamExist(state.cam) then return end
+    state.phase = 'opening'
     local ped = PlayerPedId()
     local pedCoords = GetEntityCoords(ped)
     local camRot = GetGameplayCamRot(2)
@@ -257,14 +445,22 @@ local function createCamera()
     if Config.Optics.timecycle then
         SetTimecycleModifier(Config.Optics.timecycle)
     end
+    state.openedAt = GetGameTimer()
+    state.lastInputAt = state.openedAt
+    state.consecutiveErrors = 0
+    state.phase = 'active'
 end
 
 local function destroyCamera()
     -- Ripristino completo: mai lasciare il giocatore con una stuck cam.
+    state.phase = 'closing'
+    state.transition = nil
     RenderScriptCams(false, true, 500, true, true)
     if state.cam then
-        SetCamActive(state.cam, false)
-        DestroyCam(state.cam, false)
+        if DoesCamExist(state.cam) then
+            SetCamActive(state.cam, false)
+            DestroyCam(state.cam, false)
+        end
         state.cam = nil
     end
     ClearFocus()
@@ -274,6 +470,123 @@ local function destroyCamera()
     state.playing = false
     state.velocity = vector3(0.0, 0.0, 0.0)
     state.followPos = nil
+    state.displayPos, state.displayRot, state.displayFov = nil, nil, nil
+    state.phase = 'idle'
+end
+
+-- ---------------------------------------------------------------------------
+-- Transizioni fluide (blend) + salvataggio/ripristino stato (KVP)
+-- ---------------------------------------------------------------------------
+-- Avvia un blend dalla posa renderizzata ora alla posa logica che la
+-- modalita corrente calcolera' nei prossimi frame. La posa logica
+-- (state.pos/rot/fov) non viene toccata: il blend vive solo in display*.
+local function startBlend(durationMs)
+    local ms = durationMs
+    if ms == nil then ms = (Config.Camera and Config.Camera.transitionMs) or 0 end
+    if not state.active or not ms or ms <= 0 then
+        state.transition = nil
+        return false
+    end
+    state.transition = {
+        startedAt = GetGameTimer(),
+        durationMs = ms,
+        fromPos = state.displayPos or state.pos,
+        fromRot = state.displayRot or state.rot,
+        fromFov = state.displayFov or state.fov,
+    }
+    state.phase = 'transition'
+    return true
+end
+
+-- Calcola la posa da renderizzare questo frame applicando l'eventuale
+-- blend. Chiamata dal loop dopo l'update di modalita.
+local function computeDisplayPose()
+    local tr = state.transition
+    if not tr then
+        state.displayPos, state.displayRot, state.displayFov = state.pos, state.rot, state.fov
+        return
+    end
+    local t = (GetGameTimer() - tr.startedAt) / math.max(tr.durationMs, 1)
+    if t >= 1.0 then
+        state.transition = nil
+        if state.phase == 'transition' then state.phase = 'active' end
+        state.displayPos, state.displayRot, state.displayFov = state.pos, state.rot, state.fov
+        sendState()
+        return
+    end
+    if Config.Camera and Config.Camera.transitionEase then t = easeInOut(clamp(t, 0.0, 1.0)) end
+    state.displayPos = lerpVec(tr.fromPos, state.pos, t)
+    state.displayRot = lerpRot(tr.fromRot, state.rot, t)
+    state.displayFov = lerp(tr.fromFov, state.fov, t)
+end
+
+local function vecToTable(v) return { x = v.x, y = v.y, z = v.z } end
+
+-- Snapshot completo dello stato camera in KVP (chiusura / watchdog).
+local function saveStateSnapshot()
+    if not (Config.Camera and Config.Camera.saveStateOnClose) then return end
+    local keyframes = {}
+    for i, kf in ipairs(state.keyframes) do
+        keyframes[i] = { pos = vecToTable(kf.pos), rot = vecToTable(kf.rot), fov = kf.fov }
+    end
+    local snapshot = {
+        mode = state.mode,
+        pos = vecToTable(state.pos),
+        rot = vecToTable(state.rot),
+        fov = state.fov,
+        speed = state.speed,
+        smoothing = state.smoothing,
+        segmentTime = state.segmentTime,
+        playSpeed = state.playSpeed,
+        loop = state.loop,
+        letterbox = state.letterbox,
+        crosshair = state.crosshair,
+        orbitDistance = state.orbitDistance,
+        keyframes = keyframes,
+        savedAt = GetCloudTimeAsInt(),
+    }
+    safeCall('saveStateSnapshot', function()
+        SetResourceKvpString('camy:lastState', json.encode(snapshot))
+    end)
+end
+
+-- Ripristina lo snapshot KVP. Ritorna true se applicato.
+local function restoreStateSnapshot()
+    local raw = GetResourceKvpString('camy:lastState')
+    if not raw or raw == '' then return false end
+    local ok, snap = pcall(json.decode, raw)
+    if not ok or type(snap) ~= 'table' or type(snap.pos) ~= 'table' then return false end
+    local validModes = { freecam = true, orbit = true, cinematic = true, drone = true, follow = true }
+    if snap.mode and validModes[snap.mode] then state.mode = snap.mode end
+    state.pos = vector3(snap.pos.x or 0.0, snap.pos.y or 0.0, snap.pos.z or 0.0)
+    if type(snap.rot) == 'table' then
+        state.rot = vector3(snap.rot.x or 0.0, snap.rot.y or 0.0, snap.rot.z or 0.0)
+    end
+    state.fov = clamp(tonumber(snap.fov) or state.fov, Config.Optics.minFov, Config.Optics.maxFov)
+    state.speed = clamp(tonumber(snap.speed) or state.speed, Config.Move.minSpeed, Config.Move.maxSpeed)
+    state.smoothing = clamp(tonumber(snap.smoothing) or state.smoothing, 0.0, 0.95)
+    state.segmentTime = clamp(tonumber(snap.segmentTime) or state.segmentTime,
+        Config.Cinematic.minSegmentTime, Config.Cinematic.maxSegmentTime)
+    state.playSpeed = clamp(tonumber(snap.playSpeed) or 1.0, 0.1, 4.0)
+    state.loop = snap.loop == true
+    state.letterbox = snap.letterbox == true
+    state.crosshair = snap.crosshair == true
+    state.orbitDistance = clamp(tonumber(snap.orbitDistance) or state.orbitDistance,
+        Config.Orbit.minDistance, Config.Orbit.maxDistance)
+    if Config.Camera and Config.Camera.restoreKeyframes and type(snap.keyframes) == 'table' then
+        state.keyframes = {}
+        for _, kf in ipairs(snap.keyframes) do
+            if type(kf.pos) == 'table' and type(kf.rot) == 'table'
+                and #state.keyframes < Config.Cinematic.maxKeyframes then
+                state.keyframes[#state.keyframes + 1] = {
+                    pos = vector3(kf.pos.x or 0.0, kf.pos.y or 0.0, kf.pos.z or 0.0),
+                    rot = vector3(kf.rot.x or 0.0, kf.rot.y or 0.0, kf.rot.z or 0.0),
+                    fov = tonumber(kf.fov) or Config.Optics.defaultFov,
+                }
+            end
+        end
+    end
+    return true
 end
 
 -- ---------------------------------------------------------------------------
@@ -299,17 +612,34 @@ local function checkPermission(cb)
     end)
 end
 
+local setMode -- forward declaration (usata da openCamy)
+
 local function openCamy(mode, withPanel)
     checkPermission(function(allowed)
         if not allowed then
-            notify('~r~Camy: permesso negato (ACE ' .. Config.AcePermission .. ')')
+            toast('error', _L('app_name'), _L('notify_permission_denied', Config.AcePermission))
             return
         end
-        if mode then state.mode = mode end
         if not state.active then
-            createCamera()
+            local okCreate = safeCall('createCamera', createCamera)
+            if not okCreate or not state.cam then
+                state.phase = 'error'
+                toast('error', _L('app_name'), _L('notify_camera_error'))
+                state.phase = 'idle'
+                return
+            end
             state.active = true
+            -- Ripristino stato precedente (se abilitato in config)
+            if Config.Camera and Config.Camera.restoreLastState then
+                local okRestore, restored = safeCall('restoreStateSnapshot', restoreStateSnapshot)
+                if okRestore and restored then
+                    notify('~b~' .. _L('notify_state_restored'))
+                end
+            end
+            if mode then state.mode = mode end
             TriggerServerEvent('camy:server:log', 'open:' .. state.mode)
+        elseif mode and mode ~= state.mode then
+            setMode(mode)
         end
         if withPanel ~= false then
             setPanel(true, true)
@@ -327,7 +657,8 @@ local function closeCamy()
         SetNuiFocus(false, false)
     end
     if state.active then
-        destroyCamera()
+        saveStateSnapshot()
+        safeCall('destroyCamera', destroyCamera)
         state.active = false
         TriggerServerEvent('camy:server:log', 'close')
         TriggerEvent('camy:client:closed')
@@ -335,10 +666,15 @@ local function closeCamy()
     sendState()
 end
 
-local function setMode(mode)
+setMode = function(mode)
     local valid = { freecam = true, orbit = true, cinematic = true, drone = true, follow = true }
     if not valid[mode] then return false end
+    if state.active and mode ~= state.mode then
+        state.prevMode = state.mode
+        startBlend() -- blend dalla posa attuale a quella della nuova modalita
+    end
     state.mode = mode
+    state.lastInputAt = GetGameTimer()
     state.velocity = vector3(0.0, 0.0, 0.0)
     state.followPos = nil
     if mode == 'orbit' then
@@ -403,6 +739,25 @@ local function applyCollision(from, to)
         return from
     end
     return to
+end
+
+local INPUT_CONTROLS = { 32, 33, 34, 35, 22, 36, 21, 19, 14, 15 }
+local function trackInput()
+    if state.nuiFocus then
+        state.lastInputAt = GetGameTimer()
+        return
+    end
+    if math.abs(GetDisabledControlNormal(0, 1)) > 0.01
+        or math.abs(GetDisabledControlNormal(0, 2)) > 0.01 then
+        state.lastInputAt = GetGameTimer()
+        return
+    end
+    for _, c in ipairs(INPUT_CONTROLS) do
+        if IsDisabledControlPressed(0, c) then
+            state.lastInputAt = GetGameTimer()
+            return
+        end
+    end
 end
 
 local function disableGameplayControls()
@@ -548,7 +903,7 @@ end
 -- ---------------------------------------------------------------------------
 local function addKeyframe()
     if #state.keyframes >= Config.Cinematic.maxKeyframes then
-        notify('~r~Camy: massimo keyframe raggiunto')
+        notify('~r~' .. _L('notify_max_keyframes'))
         return false
     end
     state.keyframes[#state.keyframes + 1] = {
@@ -556,7 +911,7 @@ local function addKeyframe()
         rot = state.rot,
         fov = state.fov,
     }
-    notify(('~g~Camy: keyframe %d aggiunto'):format(#state.keyframes))
+    notify('~g~' .. _L('notify_keyframe_added', #state.keyframes))
     sendState()
     return true
 end
@@ -590,7 +945,7 @@ end
 
 local function playPath()
     if #state.keyframes < 2 then
-        notify('~y~Camy: aggiungi almeno 2 keyframe (tasto ' .. Config.Keys.addKeyframe .. ')')
+        notify('~y~' .. _L('notify_need_keyframes', Config.Keys.addKeyframe))
         return false
     end
     if state.playTime >= totalPathTime() then state.playTime = 0.0 end
@@ -657,18 +1012,39 @@ CreateThread(function()
                 closeCamy()
             else
                 disableGameplayControls()
+                trackInput()
 
-                if state.mode == 'freecam' then
-                    updateFreecam(dt)
-                elseif state.mode == 'orbit' then
-                    updateOrbit(dt)
-                elseif state.mode == 'drone' then
-                    updateDrone(dt)
-                elseif state.mode == 'follow' then
-                    updateFollow(dt)
-                elseif state.mode == 'cinematic' then
-                    updateCinematic(dt)
+                -- Update modalita protetta: un errore non blocca la camera;
+                -- dopo maxConsecutiveErrors errori si chiude in sicurezza.
+                local okUpdate, updateErr = pcall(function()
+                    if state.mode == 'freecam' then
+                        updateFreecam(dt)
+                    elseif state.mode == 'orbit' then
+                        updateOrbit(dt)
+                    elseif state.mode == 'drone' then
+                        updateDrone(dt)
+                    elseif state.mode == 'follow' then
+                        updateFollow(dt)
+                    elseif state.mode == 'cinematic' then
+                        updateCinematic(dt)
+                    end
+                end)
+                if okUpdate then
+                    state.consecutiveErrors = 0
+                else
+                    state.consecutiveErrors = state.consecutiveErrors + 1
+                    print(('[%s] errore update %s (%d): %s'):format(
+                        RESOURCE, state.mode, state.consecutiveErrors, tostring(updateErr)))
+                    local maxErr = (Config.Camera and Config.Camera.maxConsecutiveErrors) or 5
+                    if state.consecutiveErrors >= maxErr then
+                        state.phase = 'error'
+                        toast('error', _L('app_name'), _L('notify_camera_error'))
+                        closeCamy()
+                    end
                 end
+
+                if state.active and state.cam then
+                computeDisplayPose()
 
                 -- FOV dinamico in base alla velocita (drone/follow)
                 local displayFov = state.fov
@@ -681,16 +1057,21 @@ CreateThread(function()
                         Config.Optics.minFov, Config.Optics.maxFov)
                 end
 
-                local roll = state.rot.y
-                local pitch = state.rot.x
+                local dispPos = state.displayPos or state.pos
+                local dispRot = state.displayRot or state.rot
+                if state.transition then
+                    displayFov = state.displayFov or displayFov
+                end
+                local roll = dispRot.y
+                local pitch = dispRot.x
                 if state.mode == 'drone' then
                     roll = roll + state.tiltRoll
                     pitch = pitch + state.tiltPitch
                 end
-                SetCamCoord(state.cam, state.pos.x, state.pos.y, state.pos.z)
-                SetCamRot(state.cam, pitch, roll, state.rot.z, 2)
+                SetCamCoord(state.cam, dispPos.x, dispPos.y, dispPos.z)
+                SetCamRot(state.cam, pitch, roll, dispRot.z, 2)
                 SetCamFov(state.cam, displayFov)
-                SetFocusPosAndVel(state.pos.x, state.pos.y, state.pos.z, 0.0, 0.0, 0.0)
+                SetFocusPosAndVel(dispPos.x, dispPos.y, dispPos.z, 0.0, 0.0, 0.0)
 
                 drawHud()
 
@@ -699,10 +1080,53 @@ CreateThread(function()
                     lastHud = now
                     sendState()
                 end
+                end -- if state.active and state.cam (post-update)
             end
             Wait(0)
         else
             Wait(250)
+        end
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Anti-stuck watchdog: handle invalido, inattivita prolungata o sessione
+-- troppo lunga -> ripristino camera gameplay. Mai stuck cam.
+-- ---------------------------------------------------------------------------
+CreateThread(function()
+    while true do
+        local wd = Config.Camera and Config.Camera.watchdog
+        Wait((wd and wd.checkMs) or 1000)
+        if wd and wd.enabled and state.active then
+            local now = GetGameTimer()
+            local reason = nil
+            if not state.cam or not DoesCamExist(state.cam) then
+                reason = 'invalid-handle'
+            elseif wd.maxSessionSeconds and wd.maxSessionSeconds > 0
+                and state.openedAt > 0
+                and now - state.openedAt > wd.maxSessionSeconds * 1000 then
+                reason = 'max-session'
+            elseif wd.idleSeconds and wd.idleSeconds > 0
+                and wd.idleModes and wd.idleModes[state.mode]
+                and not state.playing and not state.panelOpen
+                and state.lastInputAt > 0
+                and now - state.lastInputAt > wd.idleSeconds * 1000 then
+                reason = 'idle'
+            end
+            if reason then
+                print(('[%s] watchdog: ripristino camera (%s)'):format(RESOURCE, reason))
+                closeCamy()
+                -- Garanzia extra: anche se closeCamy fallisse, sblocca tutto.
+                RenderScriptCams(false, false, 0, true, true)
+                ClearFocus()
+                SetNuiFocus(false, false)
+                if wd.notifyOnRestore then
+                    toast('info', _L('app_name'),
+                        reason == 'idle' and _L('notify_watchdog_idle')
+                            or _L('notify_camera_restored'))
+                end
+                TriggerEvent('camy:client:watchdogRestore', reason)
+            end
         end
     end
 end)
@@ -752,73 +1176,95 @@ local function collectPhotoMetadata()
     }
 end
 
+-- Scatto generico screenshot-basic con upload configurato.
+-- cb(imageUrl|nil, errorCode|nil). Usato da /camyphoto e dall'autovelox.
+-- opts: { flash=bool, sound=bool, hidePanel=bool, delayMs=number }
+local function captureScreenshot(cb, opts)
+    opts = opts or {}
+    cb = cb or function() end
+    if GetResourceState('screenshot-basic') ~= 'started' then
+        cb(nil, 'screenshot-basic-missing')
+        return false
+    end
+    local uploadUrl = Config.Photo.uploadEndpoint ~= '' and Config.Photo.uploadEndpoint
+        or Config.Photo.uploadWebhook
+    if not uploadUrl or uploadUrl == '' then
+        cb(nil, 'upload-not-configured')
+        return false
+    end
+    if opts.flash then SendNUIMessage({ action = 'flash' }) end
+    if opts.sound then
+        PlaySoundFrontend(-1, 'Camera_Shoot', 'Phone_SoundSet_Michael', true)
+    end
+    local wasPanel = state.panelOpen and opts.hidePanel
+    if wasPanel then SendNUIMessage({ action = 'hideForPhoto' }) end
+    CreateThread(function()
+        Wait(opts.delayMs or 60) -- lascia renderizzare un frame pulito
+        local okCall, errCall = pcall(function()
+            exports['screenshot-basic']:requestScreenshotUpload(uploadUrl, Config.Photo.uploadField, {
+                encoding = Config.Photo.encoding,
+                quality = Config.Photo.quality,
+            }, function(response)
+                if wasPanel then SendNUIMessage({ action = 'showAfterPhoto' }) end
+                local imageUrl = nil
+                local ok, decoded = pcall(json.decode, response or '')
+                if ok and type(decoded) == 'table' then
+                    if decoded.url then
+                        imageUrl = decoded.url
+                    elseif decoded.attachments and decoded.attachments[1] and decoded.attachments[1].url then
+                        imageUrl = decoded.attachments[1].url
+                    elseif decoded.data and decoded.data.link then
+                        imageUrl = decoded.data.link
+                    end
+                end
+                if imageUrl then cb(imageUrl, nil) else cb(nil, 'upload-failed') end
+            end)
+        end)
+        if not okCall then
+            if wasPanel then SendNUIMessage({ action = 'showAfterPhoto' }) end
+            print(('[%s] screenshot-basic errore: %s'):format(RESOURCE, tostring(errCall)))
+            cb(nil, 'screenshot-error')
+        end
+    end)
+    return true
+end
+
 local function takePhoto()
     if not Config.Photo.enabled then
-        notify('~r~Camy: scatto foto disabilitato in config')
+        notify('~r~' .. _L('notify_photo_disabled'))
         return false
     end
     local now = GetGameTimer()
     local cooldownMs = (Config.Photo.cooldownSeconds or 0) * 1000
     if now - state.lastPhotoAt < cooldownMs then
         local remain = math.ceil((cooldownMs - (now - state.lastPhotoAt)) / 1000)
-        notify(('~y~Camy: aspetta %ds prima del prossimo scatto'):format(remain))
+        notify('~y~' .. _L('notify_photo_cooldown', remain))
         return false
     end
-    if GetResourceState('screenshot-basic') ~= 'started' then
-        notify('~r~Camy: risorsa screenshot-basic non avviata, scatto impossibile')
-        TriggerEvent('camy:client:photoFailed', 'screenshot-basic-missing')
-        return false
-    end
-    local uploadUrl = Config.Photo.uploadEndpoint ~= '' and Config.Photo.uploadEndpoint
-        or Config.Photo.uploadWebhook
-    if not uploadUrl or uploadUrl == '' then
-        notify('~r~Camy: configura uploadWebhook o uploadEndpoint in config.lua')
-        TriggerEvent('camy:client:photoFailed', 'upload-not-configured')
-        return false
-    end
-
-    state.lastPhotoAt = now
     local metadata = collectPhotoMetadata()
-
-    -- Flash + suono otturatore
-    if Config.Photo.flash then
-        SendNUIMessage({ action = 'flash' })
-    end
-    if Config.Photo.sound then
-        PlaySoundFrontend(-1, 'Camera_Shoot', 'Phone_SoundSet_Michael', true)
-    end
-    -- Nascondi pannello/HUD durante lo scatto per una foto pulita
-    local wasPanel = state.panelOpen
-    if wasPanel then SendNUIMessage({ action = 'hideForPhoto' }) end
-
-    Wait(60) -- lascia renderizzare un frame pulito
-
-    exports['screenshot-basic']:requestScreenshotUpload(uploadUrl, Config.Photo.uploadField, {
-        encoding = Config.Photo.encoding,
-        quality = Config.Photo.quality,
-    }, function(response)
-        if wasPanel then SendNUIMessage({ action = 'showAfterPhoto' }) end
-        local imageUrl = nil
-        local ok, decoded = pcall(json.decode, response or '')
-        if ok and type(decoded) == 'table' then
-            if decoded.url then
-                imageUrl = decoded.url
-            elseif decoded.attachments and decoded.attachments[1] and decoded.attachments[1].url then
-                imageUrl = decoded.attachments[1].url
-            elseif decoded.data and decoded.data.link then
-                imageUrl = decoded.data.link
-            end
-        end
+    local started = captureScreenshot(function(imageUrl, err)
         if not imageUrl then
-            notify('~r~Camy: upload foto fallito, controlla webhook/endpoint')
-            TriggerEvent('camy:client:photoFailed', 'upload-failed')
+            if err == 'screenshot-basic-missing' then
+                notify('~r~' .. _L('notify_screenshot_missing'))
+            elseif err == 'upload-not-configured' then
+                notify('~r~' .. _L('notify_upload_not_configured'))
+            else
+                notify('~r~' .. _L('notify_photo_failed'))
+            end
+            TriggerEvent('camy:client:photoFailed', err)
             return
         end
-        notify('~g~Camy: foto scattata e salvata')
+        notify('~g~' .. _L('notify_photo_saved'))
         TriggerServerEvent('camy:server:savePhoto', imageUrl, metadata)
         TriggerEvent('camy:client:photoTaken', imageUrl, metadata)
-    end)
-    return true
+    end, {
+        flash = Config.Photo.flash,
+        sound = Config.Photo.sound,
+        hidePanel = true,
+        delayMs = 60,
+    })
+    if started then state.lastPhotoAt = now end
+    return started
 end
 
 local function openGallery()
@@ -836,7 +1282,32 @@ RegisterNetEvent('camy:client:photoSaved', function(photo)
 end)
 
 RegisterNetEvent('camy:client:photoError', function(reason)
-    notify('~r~Camy foto: ' .. tostring(reason))
+    notify('~r~' .. _L('notify_photo_error', tostring(reason)))
+end)
+
+-- Preset sincronizzati dal server (DB): uniti a quelli KVP/builtin.
+-- I builtin non vengono mai sovrascritti.
+RegisterNetEvent('camy:client:presetData', function(serverPresets)
+    if type(serverPresets) ~= 'table' then return end
+    for _, p in ipairs(serverPresets) do
+        local name = validPresetName(p.name)
+        if name and not (presets[name] and presets[name].builtin)
+            and type(p.coords) == 'table' and type(p.rotation) == 'table' then
+            presets[name] = {
+                coords = vector3(p.coords.x or 0.0, p.coords.y or 0.0, p.coords.z or 0.0),
+                rotation = vector3(p.rotation.x or 0.0, p.rotation.y or 0.0, p.rotation.z or 0.0),
+                fov = tonumber(p.fov) or Config.Optics.defaultFov,
+            }
+        end
+    end
+    savePresets()
+    sendPresetsUpdated()
+    if state.panelOpen then sendState() end
+end)
+
+RegisterNetEvent('camy:client:settingsData', function(settings)
+    SendNUIMessage({ action = 'settingsData', settings = settings or {} })
+    TriggerEvent('camy:client:settingsLoaded', settings or {})
 end)
 
 RegisterNetEvent('camy:client:galleryData', function(photos, isAdmin)
@@ -870,11 +1341,11 @@ RegisterCommand(Config.Commands.follow, function() openCamy('follow', false) end
 RegisterCommand(Config.Photo.command, function() takePhoto() end, false)
 RegisterCommand(Config.Photo.galleryCommand, function() openGallery() end, false)
 
-RegisterKeyMapping(Config.Commands.main, 'Camy: apri/chiudi telecamera', 'keyboard', Config.Keys.toggle)
-RegisterKeyMapping(Config.Photo.command, 'Camy: scatta foto', 'keyboard', Config.Photo.key)
-RegisterKeyMapping('camy_focus', 'Camy: focus mouse pannello', 'keyboard', Config.Keys.focus)
-RegisterKeyMapping('camy_keyframe', 'Camy: aggiungi keyframe', 'keyboard', Config.Keys.addKeyframe)
-RegisterKeyMapping('camy_playpath', 'Camy: play/pausa path cinematico', 'keyboard', Config.Keys.playPath)
+RegisterKeyMapping(Config.Commands.main, _L('keybind_toggle'), 'keyboard', Config.Keys.toggle)
+RegisterKeyMapping(Config.Photo.command, _L('keybind_photo'), 'keyboard', Config.Photo.key)
+RegisterKeyMapping('camy_focus', _L('keybind_focus'), 'keyboard', Config.Keys.focus)
+RegisterKeyMapping('camy_keyframe', _L('keybind_keyframe'), 'keyboard', Config.Keys.addKeyframe)
+RegisterKeyMapping('camy_playpath', _L('keybind_playpath'), 'keyboard', Config.Keys.playPath)
 
 RegisterCommand('camy_focus', function()
     if state.active then
@@ -900,9 +1371,9 @@ RegisterCommand('camy_playpath', function()
 end, false)
 
 -- Suggerimenti chat
-TriggerEvent('chat:addSuggestion', '/' .. Config.Commands.main, 'Apri/chiudi Camy, telecamera cinematografica')
-TriggerEvent('chat:addSuggestion', '/' .. Config.Photo.command, 'Scatta una foto con Camy')
-TriggerEvent('chat:addSuggestion', '/' .. Config.Photo.galleryCommand, 'Apri la galleria foto Camy')
+TriggerEvent('chat:addSuggestion', '/' .. Config.Commands.main, _L('cmd_camy_help'))
+TriggerEvent('chat:addSuggestion', '/' .. Config.Photo.command, _L('cmd_photo_help'))
+TriggerEvent('chat:addSuggestion', '/' .. Config.Photo.galleryCommand, _L('cmd_gallery_help'))
 
 -- ---------------------------------------------------------------------------
 -- NUI callbacks
@@ -983,43 +1454,91 @@ RegisterNUICallback('stopPath', function(_, cb)
     cb('ok')
 end)
 
-RegisterNUICallback('savePreset', function(data, cb)
-    local name = data and data.name and tostring(data.name):sub(1, 40) or nil
-    if name and name ~= '' then
-        local count = 0
-        for _ in pairs(presets) do count = count + 1 end
-        if not presets[name] and count >= Config.Presets.maxSaved + #Config.Presets.defaults then
-            notify('~r~Camy: massimo preset raggiunto')
-        else
-            presets[name] = { coords = state.pos, rotation = state.rot, fov = state.fov }
-            savePresets()
-            notify('~g~Camy: preset "' .. name .. '" salvato')
-        end
+-- Preset CRUD via NUI. Risposta cb({ ok=bool, error=chiaveLocale|nil,
+-- presets=dettagli }) oltre al vecchio cb('ok') accettato dalla UI v1.0.0:
+-- la UI nuova puo' leggere ok/error, quella vecchia ignora il payload.
+local function presetCallbackResult(cb, ok, value)
+    if ok then
         sendState()
+        cb({ ok = true, name = value, presets = presetDetails() })
+    else
+        SendNUIMessage({ action = 'presetError', error = value, message = _L(value) })
+        notify('~r~' .. _L(value))
+        cb({ ok = false, error = value, message = _L(value), presets = presetDetails() })
     end
-    cb('ok')
+end
+
+RegisterNUICallback('savePreset', function(data, cb)
+    local ok, value = createPreset(data and data.name, data and data.overwrite == true)
+    if ok then notify('~g~' .. _L('notify_preset_saved', value)) end
+    presetCallbackResult(cb, ok, value)
+end)
+
+-- Alias espliciti CRUD (stessa logica, nomi nuovi per la UI v1.1.0)
+RegisterNUICallback('createPreset', function(data, cb)
+    local ok, value = createPreset(data and data.name, data and data.overwrite == true)
+    if ok then notify('~g~' .. _L('notify_preset_saved', value)) end
+    presetCallbackResult(cb, ok, value)
+end)
+
+RegisterNUICallback('updatePreset', function(data, cb)
+    local ok, value = createPreset(data and data.name, true)
+    if ok then notify('~g~' .. _L('notify_preset_updated', value)) end
+    presetCallbackResult(cb, ok, value)
+end)
+
+RegisterNUICallback('renamePreset', function(data, cb)
+    local ok, value = renamePreset(data and (data.name or data.oldName),
+        data and (data.newName or data.to))
+    if ok then notify('~g~' .. _L('notify_preset_renamed', value)) end
+    presetCallbackResult(cb, ok, value)
+end)
+
+RegisterNUICallback('duplicatePreset', function(data, cb)
+    local ok, value = duplicatePreset(data and data.name, data and data.newName)
+    if ok then notify('~g~' .. _L('notify_preset_saved', value)) end
+    presetCallbackResult(cb, ok, value)
+end)
+
+RegisterNUICallback('listPresets', function(_, cb)
+    cb({ ok = true, presets = presetDetails(), names = presetNames() })
 end)
 
 RegisterNUICallback('loadPreset', function(data, cb)
-    local p = data and data.name and presets[data.name] or nil
-    if p then
-        if not state.active then openCamy('freecam', true) end
-        state.pos = p.coords
-        state.rot = p.rotation
+    local name = data and validPresetName(data.name) or nil
+    local p = name and presets[name] or nil
+    if not p then
+        presetCallbackResult(cb, false, 'notify_preset_not_found')
+        return
+    end
+    if not state.active then
+        openCamy('freecam', true)
+        -- openCamy e' asincrono (permesso): applica dopo l'apertura
+        CreateThread(function()
+            local waited = 0
+            while not state.active and waited < 2000 do Wait(50) waited = waited + 50 end
+            if state.active then
+                startBlend()
+                state.pos, state.rot = p.coords, p.rotation
+                state.fov = p.fov or state.fov
+                sendState()
+            end
+        end)
+    else
+        startBlend() -- transizione fluida verso il preset
+        state.pos, state.rot = p.coords, p.rotation
         state.fov = p.fov or state.fov
+        state.lastInputAt = GetGameTimer()
         sendState()
     end
-    cb('ok')
+    notify('~b~' .. _L('notify_preset_loaded', name))
+    cb({ ok = true, name = name, presets = presetDetails() })
 end)
 
 RegisterNUICallback('deletePreset', function(data, cb)
-    local name = data and data.name or nil
-    if name and presets[name] and not presets[name].builtin then
-        presets[name] = nil
-        savePresets()
-        sendState()
-    end
-    cb('ok')
+    local ok, value = deletePreset(data and data.name)
+    if ok then notify('~g~' .. _L('notify_preset_deleted', value)) end
+    presetCallbackResult(cb, ok, value)
 end)
 
 RegisterNUICallback('takePhoto', function(_, cb)
@@ -1076,10 +1595,56 @@ exports('GetState', function()
 end)
 exports('TeleportCamera', function(coords, rotation, fov)
     if not state.active then openCamy('freecam', false) end
+    if state.active then startBlend() end
     if coords then state.pos = vector3(coords.x, coords.y, coords.z) end
     if rotation then state.rot = vector3(rotation.x, rotation.y, rotation.z) end
     if fov then state.fov = clamp(fov, Config.Optics.minFov, Config.Optics.maxFov) end
+    state.lastInputAt = GetGameTimer()
     sendState()
+end)
+exports('GetPhase', function() return state.phase end)
+exports('GetPresets', function() return presetDetails() end)
+exports('CreatePreset', function(name) local ok, v = createPreset(name, false) return ok, v end)
+exports('RenamePreset', function(oldName, newName) return renamePreset(oldName, newName) end)
+exports('DeletePreset', function(name) return deletePreset(name) end)
+exports('Toast', function(kind, title, message, durationMs)
+    toast(kind, title, message, durationMs)
+end)
+exports('SaveState', function() saveStateSnapshot() end)
+exports('RestoreState', function() return restoreStateSnapshot() end)
+
+-- Ack chiusura toast dalla UI (action='toast' -> callback 'toastClose')
+RegisterNUICallback('toastClose', function(_, cb) cb('ok') end)
+
+-- ---------------------------------------------------------------------------
+-- API interna condivisa con client/speedcam.lua e client/phone.lua
+-- (i file client condividono l'ambiente globale, non i local)
+-- ---------------------------------------------------------------------------
+CamyClient = {
+    notify = notify,
+    toast = toast,
+    safeCall = safeCall,
+    captureScreenshot = captureScreenshot,
+    streetNameAt = streetNameAt,
+    collectPhotoMetadata = collectPhotoMetadata,
+    openGallery = openGallery,
+    openCamy = openCamy,
+    closeCamy = closeCamy,
+    setMode = setMode,
+    setPanel = setPanel,
+    sendState = sendState,
+    presetDetails = presetDetails,
+    isActive = function() return state.active end,
+    getPhase = function() return state.phase end,
+    getState = function() return state end,
+}
+
+-- All'avvio: chiedi al server i preset sincronizzati su DB (se abilitati).
+CreateThread(function()
+    Wait(1500)
+    if Config.Presets and Config.Presets.syncToServer then
+        TriggerServerEvent('camy:server:getPresets')
+    end
 end)
 
 -- Eventi da altre risorse ----------------------------------------------------
