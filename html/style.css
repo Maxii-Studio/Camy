@@ -384,3 +384,480 @@ footer {
     font-size: 14px;
     text-shadow: 0 2px 10px #000;
 }
+
+/* ======================================================================
+   v1.1.0 — lingua, preset CRUD, autovelox, tab galleria, toast violazione
+   ====================================================================== */
+
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+}
+
+.switch em { font-style: normal; }
+
+.head-actions { display: flex; align-items: center; gap: 8px; }
+.locale-box { margin: 0; }
+.locale-box select {
+    padding: 7px 8px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: rgba(0, 0, 0, 0.35);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    cursor: pointer;
+    outline: none;
+}
+.locale-box select:focus { border-color: var(--accent); }
+.locale-box option { background: #141824; color: var(--text); }
+
+.section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+}
+.section-head h2 { margin-bottom: 0; }
+.summary-pill {
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(0, 0, 0, 0.3);
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.summary-pill.has-active { color: var(--accent); border-color: rgba(94, 225, 160, 0.45); }
+
+/* --- Preset: righe con rinomina/elimina --- */
+.preset-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 10px;
+    max-height: 168px;
+    overflow-y: auto;
+    padding-right: 2px;
+}
+.preset-list::-webkit-scrollbar { width: 5px; }
+.preset-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 3px; }
+.preset-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 6px 6px 12px;
+    border-radius: 11px;
+    border: 1px solid var(--border);
+    background: var(--bg-soft);
+    transition: border-color 0.15s, background 0.15s;
+}
+.preset-row:hover { border-color: rgba(94, 225, 160, 0.55); }
+.preset-row .preset-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    padding: 2px 0;
+}
+.preset-row .preset-name:hover { color: var(--accent); }
+.preset-row .preset-meta {
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.preset-row .mini-btn {
+    width: 27px;
+    height: 27px;
+    flex: 0 0 27px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12.5px;
+    cursor: pointer;
+    transition: all 0.14s;
+}
+.preset-row .mini-btn:hover { background: rgba(255, 255, 255, 0.12); color: var(--text); }
+.preset-row .mini-btn.danger:hover { background: rgba(255, 107, 122, 0.18); color: var(--danger); }
+.preset-row .mini-btn.confirm { color: var(--accent); }
+.preset-row.editing { border-color: var(--accent-2); background: rgba(76, 195, 255, 0.08); }
+.preset-row input[type="text"] { padding: 6px 9px; font-size: 13px; }
+.preset-create { margin-bottom: 0; }
+.field-error {
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--danger);
+}
+
+/* --- Stato telecamere / autovelox --- */
+.speedcam-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 216px;
+    overflow-y: auto;
+    padding-right: 2px;
+}
+.speedcam-list::-webkit-scrollbar { width: 5px; }
+.speedcam-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 3px; }
+.speedcam-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 11px;
+    border: 1px solid var(--border);
+    background: rgba(0, 0, 0, 0.26);
+}
+.speedcam-row.is-off { opacity: 0.55; }
+.cam-dot {
+    width: 9px;
+    height: 9px;
+    flex: 0 0 9px;
+    border-radius: 50%;
+    background: #5b6474;
+}
+.cam-dot.on {
+    background: var(--accent);
+    box-shadow: 0 0 0 3px rgba(94, 225, 160, 0.18), 0 0 10px rgba(94, 225, 160, 0.7);
+    animation: camy-pulse 2.2s ease-in-out infinite;
+}
+@keyframes camy-pulse {
+    0%, 100% { box-shadow: 0 0 0 3px rgba(94, 225, 160, 0.18), 0 0 8px rgba(94, 225, 160, 0.55); }
+    50% { box-shadow: 0 0 0 5px rgba(94, 225, 160, 0.08), 0 0 13px rgba(94, 225, 160, 0.85); }
+}
+.cam-main { flex: 1; min-width: 0; }
+.cam-main strong {
+    display: block;
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.cam-main small {
+    display: block;
+    margin-top: 1px;
+    font-size: 11.5px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.cam-state {
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.8px;
+    text-transform: uppercase;
+    color: var(--muted);
+    white-space: nowrap;
+}
+.cam-state.on { color: var(--accent); }
+
+/* Cartello limite: cerchio bianco, bordo rosso, come in strada */
+.limit-sign {
+    width: 40px;
+    height: 40px;
+    flex: 0 0 40px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: #f7f8fa;
+    border: 5px solid #d7263d;
+    color: #14161c;
+    font-size: 14px;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+.limit-sign.small { width: 34px; height: 34px; flex-basis: 34px; border-width: 4px; font-size: 12px; }
+.limit-sign.none {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.25);
+    color: var(--muted);
+}
+
+/* --- Tab galleria --- */
+.tabs {
+    display: flex;
+    gap: 6px;
+    padding: 5px;
+    margin-bottom: 16px;
+    border-radius: 14px;
+    background: rgba(0, 0, 0, 0.32);
+    border: 1px solid var(--border);
+}
+.tabs .tab {
+    flex: 1;
+    padding: 9px 6px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.18s;
+}
+.tabs .tab:hover { color: var(--text); }
+.tabs .tab.active {
+    color: #06281a;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    box-shadow: 0 6px 18px rgba(94, 225, 160, 0.3);
+}
+.tab-count {
+    display: inline-block;
+    min-width: 20px;
+    margin-left: 5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.28);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    vertical-align: 1px;
+}
+.tabs .tab:not(.active) .tab-count { background: rgba(255, 255, 255, 0.12); }
+
+/* --- Schede violazione in galleria --- */
+#violations-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 14px;
+}
+.violation-card {
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 107, 122, 0.32);
+    background: rgba(0, 0, 0, 0.35);
+    transition: transform 0.18s, border-color 0.18s;
+}
+.violation-card:hover { transform: translateY(-3px); border-color: var(--danger); }
+.violation-card img {
+    width: 100%;
+    height: 118px;
+    object-fit: cover;
+    display: block;
+    cursor: zoom-in;
+    background: #11151f;
+}
+.violation-noimg {
+    height: 118px;
+    display: grid;
+    place-items: center;
+    background:
+        repeating-linear-gradient(45deg, rgba(255,255,255,0.03) 0 10px, transparent 10px 20px),
+        #11151f;
+    color: var(--muted);
+    font-size: 12px;
+    letter-spacing: 0.4px;
+}
+.violation-meta { padding: 11px 12px 12px; font-size: 12px; color: var(--muted); line-height: 1.55; }
+.violation-meta strong { color: var(--text); display: block; font-size: 12.5px; }
+.violation-figures {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 8px 0 6px;
+}
+.violation-figures .fig-speed {
+    font-size: 20px;
+    font-weight: 800;
+    color: var(--danger);
+    font-variant-numeric: tabular-nums;
+}
+.violation-figures .fig-speed small { font-size: 11px; font-weight: 600; color: var(--muted); }
+.excess-chip {
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(215, 38, 61, 0.2);
+    border: 1px solid rgba(255, 107, 122, 0.5);
+    color: #ffb3bb;
+    font-size: 11px;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+.plate-chip {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 5px;
+    background: #f2f4f8;
+    color: #14161c;
+    font-family: "Consolas", "SF Mono", monospace;
+    font-size: 11.5px;
+    font-weight: 800;
+    letter-spacing: 1.2px;
+}
+.status-chip {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.07);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+}
+
+/* --- Toast violazione: notifica stile Polizia Stradale --- */
+#violation-toast {
+    position: fixed;
+    top: 28px;
+    right: 28px;
+    width: min(392px, calc(100vw - 40px));
+    z-index: 60;
+    overflow: hidden;
+    border-radius: 16px;
+    border: 1px solid rgba(140, 175, 255, 0.4);
+    background: linear-gradient(165deg, rgba(10, 22, 48, 0.94), rgba(8, 13, 28, 0.94));
+    box-shadow: 0 26px 64px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    backdrop-filter: blur(16px) saturate(1.25);
+    -webkit-backdrop-filter: blur(16px) saturate(1.25);
+    animation: camy-toast-in 0.38s cubic-bezier(0.2, 0.9, 0.25, 1.15);
+}
+#violation-toast.leaving { animation: camy-toast-out 0.3s ease forwards; }
+@keyframes camy-toast-in {
+    from { opacity: 0; transform: translateX(46px) translateY(-8px) scale(0.97); }
+    to { opacity: 1; transform: translateX(0) translateY(0) scale(1); }
+}
+@keyframes camy-toast-out {
+    from { opacity: 1; transform: translateX(0); }
+    to { opacity: 0; transform: translateX(46px); }
+}
+.vt-stripe {
+    height: 6px;
+    background: linear-gradient(90deg, #1d4ed8 0 62%, #f5f7fb 62% 72%, #d7263d 72% 100%);
+}
+.vt-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 0;
+    padding: 14px 16px 10px;
+}
+.vt-badge {
+    width: 42px;
+    height: 42px;
+    flex: 0 0 42px;
+    display: grid;
+    place-items: center;
+    border-radius: 12px;
+    color: #dbeafe;
+    background: linear-gradient(150deg, #1e40af, #0b1e4b);
+    border: 1px solid rgba(147, 197, 253, 0.55);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+.vt-titles { flex: 1; min-width: 0; }
+.vt-org {
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 2.2px;
+    text-transform: uppercase;
+    color: #93c5fd;
+}
+.vt-titles h2 { font-size: 17px; letter-spacing: 0.2px; color: #fff; margin-top: 2px; }
+.vt-close { flex: 0 0 32px; }
+.vt-body { padding: 2px 16px 16px; }
+.vt-numbers {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: 13px;
+    background: rgba(2, 6, 18, 0.55);
+    border: 1px solid rgba(147, 197, 253, 0.22);
+}
+.vt-speed, .vt-excess { text-align: center; min-width: 78px; }
+.vt-speed strong, .vt-excess strong {
+    display: inline-block;
+    font-size: 32px;
+    line-height: 1;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+}
+.vt-speed strong { color: #fff; }
+.vt-excess strong { color: #ff8b96; }
+.vt-speed span, .vt-excess span { font-size: 11px; font-weight: 700; color: #a9bce0; margin-left: 3px; }
+.vt-speed small, .vt-excess small {
+    display: block;
+    margin-top: 5px;
+    font-size: 10px;
+    letter-spacing: 0.7px;
+    text-transform: uppercase;
+    color: #8ea3c8;
+}
+.vt-limit-sign {
+    width: 58px;
+    height: 58px;
+    flex: 0 0 58px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: #f7f8fa;
+    border: 7px solid #d7263d;
+    color: #14161c;
+    font-size: 20px;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+.vt-meta {
+    display: grid;
+    grid-template-columns: 1fr 1.4fr;
+    gap: 10px;
+    margin-top: 12px;
+}
+.vt-meta dt {
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 1.4px;
+    text-transform: uppercase;
+    color: #8ea3c8;
+    margin-bottom: 4px;
+}
+.vt-meta dd { font-size: 13.5px; font-weight: 600; color: #eef3ff; overflow-wrap: anywhere; }
+#vt-plate {
+    display: inline-block;
+    padding: 2px 9px;
+    border-radius: 5px;
+    background: #f2f4f8;
+    color: #14161c;
+    font-family: "Consolas", "SF Mono", monospace;
+    font-weight: 800;
+    letter-spacing: 1.4px;
+}
+.vt-message {
+    margin-top: 12px;
+    padding-top: 11px;
+    border-top: 1px solid rgba(147, 197, 253, 0.2);
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: #c7d5f2;
+}
+.vt-countdown { height: 4px; background: rgba(147, 197, 253, 0.16); }
+.vt-countdown span {
+    display: block;
+    height: 100%;
+    width: 100%;
+    transform-origin: left center;
+    background: linear-gradient(90deg, #3b82f6, #93c5fd);
+}
