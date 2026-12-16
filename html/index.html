@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Camy</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <!-- Effetti a schermo intero -->
+    <div id="letterbox-top" class="letterbox hidden"></div>
+    <div id="letterbox-bottom" class="letterbox hidden"></div>
+    <div id="crosshair" class="hidden"><span></span></div>
+    <div id="flash" class="hidden"></div>
+
+    <!-- Pannello principale -->
+    <main id="panel" class="hidden" aria-label="Pannello Camy">
+        <header>
+            <div class="logo">
+                <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true">
+                    <path fill="currentColor" d="M4 7h3l2-2h6l2 2h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1zm8 11a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9zm0-7.5a3 3 0 1 1 0 6 3 3 0 0 1 0-6z"/>
+                </svg>
+                <div>
+                    <h1>Camy</h1>
+                    <p id="coords">X 0.0 · Y 0.0 · Z 0.0</p>
+                </div>
+            </div>
+            <button id="btn-close" class="icon-btn" title="Chiudi (Esc)">✕</button>
+        </header>
+
+        <nav id="modes" aria-label="Modalita camera">
+            <button data-mode="freecam" class="mode active">Freecam</button>
+            <button data-mode="orbit" class="mode">Orbit</button>
+            <button data-mode="cinematic" class="mode">Cinematic</button>
+            <button data-mode="drone" class="mode">Drone</button>
+            <button data-mode="follow" class="mode">Follow</button>
+        </nav>
+
+        <section class="sliders">
+            <label>
+                <span>Velocita <output id="out-speed">8.0</output></span>
+                <input id="in-speed" type="range" min="0.5" max="120" step="0.5" value="8">
+            </label>
+            <label>
+                <span>FOV <output id="out-fov">50</output></span>
+                <input id="in-fov" type="range" min="10" max="110" step="1" value="50">
+            </label>
+            <label>
+                <span>Smoothing <output id="out-smoothing">0.18</output></span>
+                <input id="in-smoothing" type="range" min="0" max="0.95" step="0.01" value="0.18">
+            </label>
+        </section>
+
+        <section class="toggles">
+            <label class="switch"><input id="in-letterbox" type="checkbox"><span></span>Letterbox</label>
+            <label class="switch"><input id="in-crosshair" type="checkbox"><span></span>Mirino</label>
+            <label class="switch"><input id="in-collision" type="checkbox"><span></span>Collisione</label>
+            <label class="switch"><input id="in-loop" type="checkbox"><span></span>Loop path</label>
+        </section>
+
+        <section id="cinematic-box">
+            <h2>Path cinematico</h2>
+            <p class="hint"><span id="keyframe-count">0</span> keyframe · tasto K per aggiungerne uno</p>
+            <div class="row">
+                <button id="btn-add-keyframe" class="btn">+ Keyframe</button>
+                <button id="btn-play" class="btn primary">▶ Play</button>
+                <button id="btn-pause" class="btn">⏸ Pausa</button>
+                <button id="btn-stop" class="btn">⏹ Stop</button>
+                <button id="btn-clear-keyframes" class="btn danger">Pulisci</button>
+            </div>
+            <label>
+                <span>Durata segmento (s) <output id="out-segment">4.0</output></span>
+                <input id="in-segment" type="range" min="0.5" max="30" step="0.5" value="4">
+            </label>
+            <label>
+                <span>Velocita riproduzione <output id="out-playspeed">1.0x</output></span>
+                <input id="in-playspeed" type="range" min="0.1" max="4" step="0.1" value="1">
+            </label>
+        </section>
+
+        <section>
+            <h2>Preset posizioni</h2>
+            <div id="preset-list" class="chips"></div>
+            <div class="row">
+                <input id="preset-name" type="text" maxlength="40" placeholder="Nome nuovo preset">
+                <button id="btn-save-preset" class="btn">Salva qui</button>
+            </div>
+        </section>
+
+        <section class="actions">
+            <button id="btn-photo" class="btn primary big">📸 Scatta foto</button>
+            <button id="btn-gallery" class="btn big">🖼 Galleria</button>
+            <button id="btn-hide" class="btn big">Nascondi pannello</button>
+        </section>
+
+        <footer>
+            WASD muovi · Mouse guarda · Rotella velocita/zoom · Shift veloce · Alt lento · F8 foto
+        </footer>
+    </main>
+
+    <!-- Galleria foto -->
+    <main id="gallery" class="hidden" aria-label="Galleria foto Camy">
+        <header>
+            <div class="logo">
+                <div>
+                    <h1>Galleria Camy</h1>
+                    <p id="gallery-subtitle">Le tue foto</p>
+                </div>
+            </div>
+            <button id="btn-gallery-close" class="icon-btn" title="Chiudi">✕</button>
+        </header>
+        <div id="gallery-grid"></div>
+        <p id="gallery-empty" class="hint hidden">Nessuna foto salvata. Scattane una con F8 o /camyphoto.</p>
+    </main>
+
+    <!-- Anteprima foto grande -->
+    <div id="lightbox" class="hidden">
+        <img id="lightbox-img" alt="Foto Camy">
+        <p id="lightbox-caption"></p>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>
