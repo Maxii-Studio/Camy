@@ -1,0 +1,56 @@
+name: Build and Package
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  validate:
+    name: Lua syntax check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua
+        run: sudo apt-get update && sudo apt-get install -y lua5.4
+      - name: Syntax check Lua files
+        run: |
+          for f in fxmanifest.lua config.lua client/main.lua server/main.lua; do
+            echo "Checking $f"
+            luac5.4 -p "$f"
+          done
+      - name: Check NUI files exist
+        run: |
+          test -f html/index.html
+          test -f html/style.css
+          test -f html/app.js
+          test -f sql/camy.sql
+
+  package:
+    name: Package ZIP
+    runs-on: ubuntu-24.04
+    needs: validate
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create resource ZIP
+        run: |
+          mkdir -p dist/Camy
+          cp -r fxmanifest.lua config.lua client server html sql README.md LICENSE dist/Camy/
+          cd dist && zip -r Camy.zip Camy
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Camy
+          path: dist/Camy.zip
+          if-no-files-found: error
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          gh release create "$TAG" dist/Camy.zip \
+            --title "Camy $TAG" \
+            --generate-notes || echo "Release $TAG gia esistente, salto."
