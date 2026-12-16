@@ -1,0 +1,8 @@
+# FiveM / editor
+*.log
+.DS_Store
+.vscode/
+.idea/
+# Pacchetti release
+dist/
+*.zip
